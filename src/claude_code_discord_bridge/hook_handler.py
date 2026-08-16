@@ -94,13 +94,46 @@ def classify(tool_name: str, tool_input: dict, cwd: str) -> str:
     return "needs_confirmation"
 
 
-def ask_discord(tool_name: str, tool_input: dict, cwd: str, session_id: str) -> str | None:
+def extract_intent(transcript_path: str) -> str:
+    """transcript(JSONL)から、直近のアシスタント発言のテキスト部分を抽出する。
+    PreToolUse発火時点では、これから実行するツール呼び出しを含むアシスタント
+    メッセージが直前に書き込まれているため、そのテキストが「実施したいこと」の
+    自然言語説明にあたる。見つからない場合は空文字を返す。
+    """
+    if not transcript_path:
+        return ""
+    try:
+        lines = Path(transcript_path).read_text().splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("type") != "assistant":
+            continue
+        content = entry.get("message", {}).get("content", []) or []
+        texts = [block.get("text", "") for block in content if block.get("type") == "text"]
+        return "\n".join(t for t in texts if t).strip()
+    return ""
+
+
+def ask_discord(
+    tool_name: str, tool_input: dict, cwd: str, session_id: str, intent: str
+) -> tuple[str | None, str | None]:
+    """戻り値は (decision, answer)。answerはAskUserQuestionで選択肢ボタンが
+    押された場合のみ値を持ち、それ以外はNone。
+    """
     url = f"http://{BRIDGE_LOCAL_HOST}:{BRIDGE_LOCAL_PORT}/permission-request"
     payload = {
         "tool_name": tool_name,
         "tool_input": tool_input,
         "cwd": cwd,
         "session_id": session_id,
+        "intent": intent,
     }
     headers = {"Authorization": f"Bearer {BRIDGE_LOCAL_AUTH_TOKEN}"}
     try:
@@ -111,11 +144,14 @@ def ask_discord(tool_name: str, tool_input: dict, cwd: str, session_id: str) -> 
             timeout=(CONNECT_TIMEOUT_SECONDS, BRIDGE_RESPONSE_TIMEOUT_SECONDS + 30),
         )
         resp.raise_for_status()
-        decision = resp.json().get("decision")
-        return decision if decision in ("allow", "deny") else None
+        data = resp.json()
+        decision = data.get("decision")
+        if decision not in ("allow", "deny"):
+            return None, None
+        return decision, data.get("answer")
     except requests.exceptions.RequestException:
         # Bot未接続などの場合は通常の確認プロンプトにフォールバックする(ADR 0002)
-        return None
+        return None, None
 
 
 def emit(decision: str | None, reason: str = "") -> None:
@@ -136,6 +172,7 @@ def main() -> None:
     tool_input = hook_input.get("tool_input", {}) or {}
     cwd = hook_input.get("cwd", "")
     session_id = hook_input.get("session_id", "")
+    transcript_path = hook_input.get("transcript_path", "")
     permission_mode = hook_input.get("permission_mode", "default")
 
     if permission_mode == "bypassPermissions":
@@ -150,11 +187,15 @@ def main() -> None:
         emit("deny", "ローカルのpermissions.denyに一致したため拒否しました")
         return
 
-    decision = ask_discord(tool_name, tool_input, cwd, session_id)
+    intent = extract_intent(transcript_path)
+    decision, answer = ask_discord(tool_name, tool_input, cwd, session_id, intent)
     if decision == "allow":
         emit("allow", "Discord経由で許可されました")
     elif decision == "deny":
-        emit("deny", "Discord経由で拒否されました(応答タイムアウトの場合を含む)")
+        if answer:
+            emit("deny", f"ユーザーの回答: {answer}")
+        else:
+            emit("deny", "Discord経由で拒否されました(応答タイムアウトの場合を含む)")
     else:
         emit(None)
 
